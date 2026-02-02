@@ -1,5 +1,10 @@
-# interval
-A JavaScript Interval library for Interval Arithmetic
+# JavaScript Interval Arithmetic Library
+
+A rigorous, IEEE 1788-compliant interval arithmetic library for JavaScript that provides guaranteed enclosure of real values with explicit handling of rounding errors, domain restrictions, and numerical reliability.
+
+[![Version](https://img.shields.io/badge/version-2.04-blue.svg)](https://github.com/yourusername/integration-library)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![JavaScript](https://img.shields.io/badge/javascript-ES6+-yellow.svg)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 
 # License
 This project is released under the MIT License (see LICENSE).
@@ -16,13 +21,7 @@ Other JavaScript libraries can be found at https://www.hvks.com/Numerical/js.htm
 # Contact information
 Email: hve@hvks.com  
 Website: [www.hvks.com](https://www.hvks.com)
-Email: hve@hvks.com
-
-# JavaScript Interval Arithmetic Library
-
-A rigorous, IEEE 1788-compliant interval arithmetic library for JavaScript that provides guaranteed enclosure of real values with explicit handling of rounding errors, domain restrictions, and numerical reliability.
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+Email: hve@hvks.com  
 
 ## Overview
 

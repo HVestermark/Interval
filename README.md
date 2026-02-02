@@ -6,11 +6,6 @@ A rigorous, IEEE 1788-compliant interval arithmetic library for JavaScript that 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![JavaScript](https://img.shields.io/badge/javascript-ES6+-yellow.svg)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 
-# License
-This project is released under the MIT License (see LICENSE).
-
-A commercial / sublicensing option is available for organizations or vendors that wish to obtain an alternative license permitting sale or sublicensing under different terms. For commercial licensing inquiries, please contact: https://www.hvks.com/license.html.
-
 # External Resources
 An external test bench is available at www.hvks.com/Numerical/Test/Interval.html for accuracy and performance testing.
 
@@ -385,7 +380,6 @@ Additional JavaScript numerical libraries: [www.hvks.com/Numerical/js.html](http
 This project is released under the [MIT License](LICENSE).
 
 A commercial/sublicensing option is available for organizations or vendors that wish to obtain an alternative license permitting sale or sublicensing under different terms. For commercial licensing inquiries, please visit: [www.hvks.com/license.html](https://www.hvks.com/license.html)
-
 
 
 ## Contributing

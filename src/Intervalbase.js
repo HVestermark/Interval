@@ -39,6 +39,33 @@
 // 02.02    HVE/15-Apr-2024 New algorithm for log(x), exp(x) and log10(x) increasing speed and accuracy
 // 02.03    HVE/16-Apr-2024 Change name of method and functions to be complaint with the IEEE1788 interval standard
 // 02.04    HVE/15-Jan-2026 Added IEEE1788 interval.hull() and correctly now handles Interval.NaI() (Not an Interval)
+// 02.05    2026-Nov-28     Correctness release. Results that did not contain the true value:
+//                          sin([6,8]) and cos([3,9]) missed the extreme +1/-1 when the interval wrapped past 2pi;
+//                          sqr() had no outward rounding and gave [0,0] for sqr(1e-200); sqr([-3,-2]) gave [0,9];
+//                          pow([-2,3],2) gave [4,9], pow([2,3],0.5) rounded the lower bound up, pow([-2,-2],[1,3])
+//                          missed (-2)^2; atan2([1,2],[-2,-1]) gave a point; mul([0,1],[1,inf]) gave NaI (0*inf).
+//                          New directed-rounding kernels _addRound, _mulRound, _divRound, _ipowRound also make
+//                          overflow safe (a lower bound never becomes +Infinity for a finite value) and treat
+//                          the underflow range conservatively. _twoproduct scaled by 2^-53 instead of 2^-28.
+//                          Math.succ/Math.pred polyfill: below 2^-1021 succ(x) returned x (x+|x|*2^-1074 underflowed).
+//                          Rewritten: sin, cos, tan (robust critical-point test), sqr, pow (exact integer powers
+//                          for any sign, exp(y*log(x)) otherwise), div (IEEE 1788 cases when 0 is in the divisor:
+//                          1/[0,2] = [0.5,inf], x/[0,0] = empty), atan2 (all corners, branch cut, origin).
+//                          sinh, cosh, tanh, asinh, acosh, atanh evaluate the endpoints (cosh([-1,1]) was
+//                          [0.37,2.72], tanh([-1,1]) had upper bound 5.6, asinh(-1e8) was [-inf,-18]).
+//                          IEEE 1788 domains: log, log10, asin, acos, acosh, atanh, sqrt, pow restrict the input
+//                          to the domain and return the empty interval (decoration TRV) outside it, not NaI.
+//                          Decorations: COM only for bounded intervals (DAC when unbounded), neg() kept TRV/DAC
+//                          (sub() lost it), overflow tested with || (was &&), log([0,1]) is TRV.
+//                          mul() and div() return closed intervals (the open ends were combined as for add(),
+//                          which can exclude an endpoint the product reaches: [0,1]*(0,1] contains 0).
+//                          Open/closed endpoints: equal() compared undefined fields, so [1,2] == (1,2); in()
+//                          ignored open ends; neg() and abs() lost or mixed up the open ends; "(1)" parsed as [1,1].
+//                          parseInterval: invalid input threw ReferenceError (interval.NaI); now accepts Infinity,
+//                          inf, omitted bounds "[1,]", ";" as separator, [empty], [entire], [NaI]; no RegExp.$n.
+//                          A literal interval is COM when bounded (was DAC for inexact decimals).
+//                          isPoint() was true for the empty interval. Interval(null) threw. Constants are frozen.
+//                          toString() and friends print [NaI]. Added Interval.entire(). Node export.
 //
 // End of Change Record
 //
@@ -72,7 +99,7 @@
 function Interval(...args) {
     // Handling invocation without 'new' (as a conversion rather than construction)
     if (!new.target) {
-        if (typeof args[0] === "object" && args[0].constructor === Interval) return args[0];
+        if (args[0] instanceof Interval) return args[0];
         else return new Interval(...args);
     }
     
@@ -138,10 +165,15 @@ function Interval(...args) {
     this.left = lowerBound;
     this.right = upperBound;
     this.type = type;
+    // Decoration flag according to the IEEE1788 standard: COM is only for bounded intervals
     if(type==Interval._EMPTY) // Is EMPTY Interval?
         this.decoration=Interval._TRV;
+    else if (Number.isNaN(this.left) || Number.isNaN(this.right))
+        this.decoration=Interval._ILL;
+    else if (!Number.isFinite(this.left) || !Number.isFinite(this.right))
+        this.decoration=Interval._DAC;
     else
-        this.decoration=Interval._COM;  // decoration flag according to IEEE1788 standard.
+        this.decoration=Interval._COM;
 }
 
 
@@ -190,7 +222,23 @@ Interval.NaI = function () {
 /// 
 /// @returns {Interval} Empty interval
 Interval.empty = function () {
-    return new Interval();   // your existing empty constructor
+    return new Interval();
+};
+
+/// @brief Library version
+Interval.version = "02.05";
+
+/// @brief Construct the entire real line [-inf,+inf] (decoration DAC).
+///
+/// @returns {Interval} Entire interval
+Interval.entire = function () {
+    return new Interval(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY);
+};
+
+/// @brief An Interval argument as an Interval: a Number becomes a point, a string is parsed
+/// @private
+Interval._arg = function (x) {
+    return (x instanceof Interval) ? x : new Interval(x);
 };
 
 function leftIsLess(a, b) {
@@ -234,6 +282,9 @@ Interval.LN2= new Interval(0.69314718055994529,0.69314718055994540);
 Interval.E= new Interval(2.7182818284590451,2.7182818284590455);
 Interval.PI= new Interval(3.1415926535897931,3.1415926535897936);
 Interval.SQRT2= new Interval(1.4142135623730947,1.4142135623730951);
+// The constants are shared, so they are frozen: Interval.PI.leftinterval(0) can no longer change pi for everyone
+Object.freeze(Interval.zero); Object.freeze(Interval.one); Object.freeze(Interval.LN10); Object.freeze(Interval.LN2);
+Object.freeze(Interval.E); Object.freeze(Interval.PI); Object.freeze(Interval.SQRT2);
 
 
 
@@ -308,8 +359,8 @@ if (typeof Math.succ === "undefined") {
     let a=Math.abs(x); 
     if(a>=Interval._th1) 
         return x+a*Interval._c1;
-    if(a<Interval._th2)
-        return x+a*Interval._c1074; 
+    if(a<Interval._th2)   // 02.05: add 2^-1074 itself (x+a*2^-1074 underflowed to x, so succ(x) was x)
+        return x+Interval._c1074;  
     let c=Interval._c53p*x;
     let e=Interval._c1*Math.abs(c);
     return (c+e)*Interval._c53;     
@@ -331,8 +382,8 @@ if (typeof Math.pred === "undefined") {
     let a=Math.abs(x); 
     if(a>=Interval._th1) 
        return x-a*(Interval._c1);
-	if(a<Interval._th2) 
-        return x-a*Interval._c1074;
+	if(a<Interval._th2)   // 02.05: subtract 2^-1074 itself
+        return x-Interval._c1074;
 	let c=Interval._c53p*x; 
     let e=Interval._c1*Math.abs(c); 
 	return (c-e)*Interval._c53;
@@ -506,8 +557,9 @@ Interval._split = function(a) {
 /// @param {number} b Second factor
 /// @returns {number[]} Tuple [x, y] where x is the rounded product and y is the exact rounding error
 Interval._twoproduct = function(a, b) {var an,bn;
-  if(Math.abs(a)>Interval._th) {an=a*Interval._c1;bn=b*Interval._c28p;} 
-  else if(Math.abs(b)>Interval._th)   {an=a*Interval._c28p;bn=b*Interval._c1;} 
+  // Scale by 2^-28 and 2^28 so an*bn = a*b exactly (02.05: the factor was _c1 = 2^-53+2^-105, not a power of two)
+  if(Math.abs(a)>Interval._th) {an=a*Interval._c28;bn=b*Interval._c28p;}
+  else if(Math.abs(b)>Interval._th)   {an=a*Interval._c28p;bn=b*Interval._c28;}  
   else {an=a;bn=b;}  
   let x = a * b;
   let splitA = Interval._split(an);
@@ -521,8 +573,8 @@ Interval._twoproduct = function(a, b) {var an,bn;
   let t1= Math.abs(x) > Interval._th2 ? ((-x*0.5) + (splitA[0]*0.5) * splitB[0])*2:  -x + splitA[0] * splitB[0];
   let t2=t1 + splitA[0] * splitB[1];
   let t3=t2 + splitA[1] * splitB[0];
-  let errnew=t3 + splitA[1] * splitB[1]; 
-  y=errnew;
+  let errnew=t3 + splitA[1] * splitB[1];
+  let y=errnew;
  //if(!Number.isNaN(errnew)&&errnew!=y)  // DEBUG
 //     alert("err discrepancy in _twoproduct")// DEBUG
   if (!Number.isFinite(x)) // If overflow occurs then set err=0
@@ -562,6 +614,91 @@ Interval.succ=function(x) {
 /// @returns {number} Next representable floating-point value less than x
 Interval.pred=function(x) {
     return Math.pred(x); }
+
+/// @brief Below this magnitude the error-free product is not reliable (underflow), so bounds are widened by one ulp
+Interval._tiny = Math.ldexp(1, -960);
+
+/// @brief One ulp down / up. A +Infinity lower bound (or -Infinity upper bound) of a real value becomes
+///        the largest finite number, since the exact value is finite.
+Interval._lo = function (v) { return v === Number.POSITIVE_INFINITY ? Number.MAX_VALUE : Math.pred(v); };
+Interval._hi = function (v) { return v === Number.NEGATIVE_INFINITY ? -Number.MAX_VALUE : Math.succ(v); };
+/// @brief Two ulps down / up, for library functions whose error is not known to be below one ulp
+Interval._lo2 = function (v) { return Interval._lo(Interval._lo(v)); };
+Interval._hi2 = function (v) { return Interval._hi(Interval._hi(v)); };
+
+/// @brief a+b rounded down (up=false) or up (up=true), using the exact error of the sum
+Interval._addRound = function (a, b, up) {
+    const [s, e] = Interval._twosum(a, b);
+    if (!Number.isFinite(s)) {
+        if (Number.isFinite(a) && Number.isFinite(b))      // overflow: the exact sum is finite
+            return up ? (s > 0 ? s : -Number.MAX_VALUE) : (s < 0 ? s : Number.MAX_VALUE);
+        return s;
+    }
+    if (up) return e > 0 ? Math.succ(s) : s;
+    return e < 0 ? Math.pred(s) : s;
+};
+
+/// @brief a*b rounded down or up. As IEEE 1788 requires for interval bounds, 0 times anything
+///        (also infinity) is 0.
+Interval._mulRound = function (a, b, up) {
+    if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
+    if (a === 0 || b === 0) return 0;
+    const p = a * b;
+    if (!Number.isFinite(p)) {
+        if (Number.isFinite(a) && Number.isFinite(b))      // overflow: the exact product is finite
+            return up ? (p > 0 ? p : -Number.MAX_VALUE) : (p < 0 ? p : Number.MAX_VALUE);
+        return p;
+    }
+    if (Math.abs(p) < Interval._tiny)                     // near underflow: widen by one ulp
+        return up ? Math.succ(p) : Math.pred(p);
+    const e = Interval._twoproduct(a, b)[1];
+    if (up) return e > 0 ? Math.succ(p) : p;
+    return e < 0 ? Math.pred(p) : p;
+};
+
+/// @brief a/b rounded down or up (b != 0). The sign of the exact residual a - q*b tells on which
+///        side of a/b the rounded quotient q lies.
+Interval._divRound = function (a, b, up) {
+    const q = a / b;
+    if (Number.isNaN(q)) return q;
+    if (!Number.isFinite(q)) {
+        if (Number.isFinite(a) && Number.isFinite(b))      // overflow: the exact quotient is finite
+            return up ? (q > 0 ? q : -Number.MAX_VALUE) : (q < 0 ? q : Number.MAX_VALUE);
+        return q;
+    }
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a === 0) return q;   // inf/x, x/inf, 0/x are exact
+    if (q === 0)                                          // underflow to zero: the exact quotient is tiny, not 0
+        return ((a > 0) === (b > 0)) ? (up ? Number.MIN_VALUE : 0) : (up ? 0 : -Number.MIN_VALUE);
+    if (Math.abs(q) < Interval._tiny || Math.abs(a) < Interval._tiny)
+        return up ? Math.succ(q) : Math.pred(q);
+    const [p, e] = Interval._twoproduct(q, b);
+    const r = (a - p) - e;                                // a - q*b; a-p is exact (Sterbenz)
+    if (r === 0) return q;
+    const below = (r > 0) === (b > 0);                    // q < a/b
+    if (up) return below ? Math.succ(q) : q;
+    return below ? q : Math.pred(q);
+};
+
+/// @brief x^k for x >= 0 and an integer k >= 0, rounded down or up (repeated squaring)
+Interval._ipowRound = function (x, k, up) {
+    let r = 1, b = x;
+    while (k > 0) {
+        if (k % 2 === 1) r = Interval._mulRound(r, b, up);
+        k = Math.floor(k / 2);
+        if (k > 0) b = Interval._mulRound(b, b, up);
+        if (!up) { r = Math.max(r, 0); b = Math.max(b, 0); }    // the exact values are >= 0
+    }
+    return r;
+};
+
+/// @brief Does [l,r] contain c + k*period for some integer k? Conservative: also true when such a
+///        point lies within a few ulps of an endpoint, so a critical point is never missed.
+Interval._hits = function (l, r, c, period) {
+    if (!Number.isFinite(l) || !Number.isFinite(r)) return true;
+    const tol = 8 * Number.EPSILON * Math.max(1, Math.abs(l), Math.abs(r));
+    const k = Math.ceil((l - tol - c) / period);
+    return c + k * period <= r + tol;
+};
 
 
 ////////////////////////////////////////////////////////////////////////
@@ -680,17 +817,12 @@ Interval.prototype.mig=function() {
 Interval.prototype.in = function(x) {
     if (this.isNaI()) return false;
     if (this.isEmpty()) return false;
-
-    const lo = this.inf();
-    const hi = this.sup();
-
-    if (typeof x === "number") {
-        return lo <= x && x <= hi;
-    } else { // x is interval-like
-        const xlo = x.inf ? x.inf() : Math.min(x.left, x.right);
-        const xhi = x.sup ? x.sup() : Math.max(x.left, x.right);
-        return lo <= xlo && xhi <= hi;
-    }
+    if (x instanceof Interval) return Interval.subset(x, this);
+    if (typeof x !== "number" || Number.isNaN(x)) return false;
+    const lo = this.inf(), hi = this.sup(), t = this.intervaltype();
+    const leftClosed = (t === Interval._CLOSED || t === Interval._RIGHT_OPEN);
+    const rightClosed = (t === Interval._CLOSED || t === Interval._LEFT_OPEN);
+    return (leftClosed ? lo <= x : lo < x) && (rightClosed ? x <= hi : x < hi);
 };
 
 
@@ -858,7 +990,8 @@ Interval._ComputeIntervalType=function(a,b)
 /// @param {number} [radix] Optional radix forwarded to Number.toString()
 /// @returns {string} String representation of the interval
 Interval.prototype.toString=function()
-	{ 
+	{
+    if(this.isNaI()) return "[NaI]";
     if(this.isEmpty()) return "[\u2205]";
     let leftbracket=this.intervaltype()==1||this.intervaltype()==3?"[":"(";
     let rightbracket=this.intervaltype()==1||this.intervaltype()==2?"]":")";
@@ -881,7 +1014,8 @@ Interval.prototype.toString=function()
 /// @param {number} [digits] Number of digits after the decimal point
 /// @returns {string} Fixed-point string representation of the interval
 Interval.prototype.toFixed=function()
-	{    
+	{
+    if(this.isNaI()) return "[NaI]";
     if(this.isEmpty()) return "[\u2205]";
     let leftbracket=this.intervaltype()==1||this.intervaltype()==3?"[":"(";
     let rightbracket=this.intervaltype()==1||this.intervaltype()==2?"]":")";
@@ -903,7 +1037,8 @@ Interval.prototype.toFixed=function()
 /// @param {number} [fractionDigits] Number of digits after the decimal point
 /// @returns {string} Exponential string representation of the interval
 Interval.prototype.toExponential=function()
-	{     
+	{
+    if(this.isNaI()) return "[NaI]";
     if(this.isEmpty()) return "[\u2205]";
     let leftbracket=this.intervaltype()==1||this.intervaltype()==3?"[":"(";
     let rightbracket=this.intervaltype()==1||this.intervaltype()==2?"]":")";
@@ -925,7 +1060,8 @@ Interval.prototype.toExponential=function()
 /// @param {number} [precision] Number of significant digits
 /// @returns {string} Precision-based string representation of the interval
 Interval.prototype.toPrecision=function()
-	{  
+	{
+    if(this.isNaI()) return "[NaI]";
     if(this.isEmpty()) return "[\u2205]";
     let leftbracket=this.intervaltype()==1||this.intervaltype()==3?"[":"(";
     let rightbracket=this.intervaltype()==1||this.intervaltype()==2?"]":")";
@@ -946,6 +1082,7 @@ Interval.prototype.toPrecision=function()
 ///
 /// @returns {string} Short string representation
 Interval.prototype.toStringShort=function() {
+    if(this.isNaI()) return "[NaI]";
     if(this.isEmpty()) return "[\u2205]";
     let leftbracket=this.intervaltype()==1||this.intervaltype()==3?"[":"(";
     let rightbracket=this.intervaltype()==1||this.intervaltype()==2?"]":")";
@@ -1011,10 +1148,8 @@ Interval.prototype.isEmpty = function () {
     // Proper empty check
    // if (this.left > this.right)
    //     return true;
-    // Open interval with identical bounds is empty
-    if (this.left === this.right &&
-        this.leftInclusive === 1 &&
-        this.rightInclusive === 1)
+    // An interval with identical bounds and an open end is empty
+    if (this.left === this.right && this.intervaltype() !== Interval._CLOSED)
         return true;
     return false;
 };
@@ -1039,6 +1174,7 @@ Interval.prototype.isEntire=function() {
 /// @returns {boolean} True if left == right
 // isPoint()
 Interval.prototype.isPoint=function() {
+    if(this.isEmpty()) return false;   // 02.05: the empty interval is not a point
     if(!Number.isNaN(this.left)&&!Number.isNaN(this.right))
         if(this.left==this.right) return true;
     return false;
@@ -1090,7 +1226,14 @@ Interval.prototype.isNaI = function () {
 Interval.prototype.neg=function() {
     if (this.isNaI())
         return Interval.NaI();
-	return new Interval(-this.right,-this.left);
+    if (this.isEmpty())
+        return new Interval();
+    // The left end becomes the right end, so a left-open interval becomes right-open and vice versa
+    const t = this.intervaltype();
+    let result = new Interval(-this.right, -this.left);
+    result.intervaltype(t === Interval._LEFT_OPEN ? Interval._RIGHT_OPEN : t === Interval._RIGHT_OPEN ? Interval._LEFT_OPEN : t);
+    result.intervaldecoration(this.intervaldecoration());
+    return result;
 }
 
 /// @brief Absolute value of an interval.
@@ -1114,21 +1257,25 @@ Interval.prototype.neg=function() {
 Interval.prototype.abs = function() {
     if (this.isNaI())
         return Interval.NaI();
+    if (this.isEmpty())
+        return new Interval();
 
-    // Convert the interval to an array [low, high]
     let [left, right] = this.toArray();
-    let result;
-    if (left >= 0) 
-        // The interval is entirely non-negative
-        result= new Interval(left, right);
-    else if (right < 0) 
-        // The interval is entirely negative
-        result=new Interval(-right, -left);
-    else 
-        // The interval spans both negative and positive numbers
-        result=new Interval(0, Math.max(-left, right));
-    // Maintain interval type and decoration
-    result.intervaltype(this.intervaltype());
+    const t = this.intervaltype();
+    const leftOpen = (t === Interval._LEFT_OPEN || t === Interval._OPEN);
+    const rightOpen = (t === Interval._RIGHT_OPEN || t === Interval._OPEN);
+    let lo, hi, loOpen, hiOpen;
+    if (left >= 0) {            // entirely non-negative
+        lo = left; hi = right; loOpen = leftOpen; hiOpen = rightOpen;
+    } else if (right <= 0) {    // entirely non-positive: the ends swap
+        lo = -right; hi = -left; loOpen = rightOpen; hiOpen = leftOpen;
+    } else {                    // spans zero: 0 is always included
+        lo = 0; loOpen = false;
+        if (-left > right) { hi = -left; hiOpen = leftOpen; }
+        else if (right > -left) { hi = right; hiOpen = rightOpen; }
+        else { hi = right; hiOpen = leftOpen && rightOpen; }
+    }
+    let result = new Interval(lo, hi, (loOpen ? "(" : "[") + (hiOpen ? ")" : "]"));
     result.intervaldecoration(this.intervaldecoration());
     return result;
 };
@@ -1165,6 +1312,8 @@ Interval.isEntire=function(x) {return x.isEntire();}
 /// @returns {Interval} Closed interval contained in x
 Interval.toClose=function(x)
 	{
+    x = Interval._arg(x);
+    if (x.isNaI() || x.isEmpty()) return x;
     let type=x.intervaltype();
     if(type==Interval._CLOSED)
          return x;
@@ -1191,7 +1340,9 @@ Interval.toClose=function(x)
 /// @param {Interval} x Input interval
 /// @returns {Interval} Open interval containing x
 Interval.toOpen=function(x)
-	{  
+	{
+    x = Interval._arg(x);
+    if (x.isNaI() || x.isEmpty()) return x;
     let type=x.intervaltype();
     if(type==Interval._OPEN)
          return x;
@@ -1226,35 +1377,23 @@ Interval.toOpen=function(x)
 /// @param {Interval} b
 /// @returns {Interval}
 // add function
-Interval.add=function(a,b) { 
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
-    if (!(b instanceof Interval)) b = new Interval(b);
+Interval.add=function(a,b) {
+    a = Interval._arg(a); b = Interval._arg(b);
     if (a.isNaI() || b.isNaI())
         return Interval.NaI();
-
     // Handle EMPTY interval first
 	if (a.isEmpty()) return a;
-	if (b.isEmpty()) return b;                     
-	// Neither a or b is [EMPTY]
-    let x= a.toArray(a);
-    let y= b.toArray(b);
-    let [xleft,errleft] = Interval._twosum(x[0],y[0]);
-    let [xright,errright] = Interval._twosum(x[1],y[1]);
-	// Any adjustment?
-	if (errleft < 0)
-		xleft=Math.pred(xleft);
-	if (errright > 0)
-		xright = Math.succ(xright);
-    let result = new Interval(xleft,xright);
+	if (b.isEmpty()) return b;
+    let x = a.toArray(), y = b.toArray();
+    let xleft = Interval._addRound(x[0], y[0], false);
+    let xright = Interval._addRound(x[1], y[1], true);
+    let result = new Interval(xleft, xright);
     // Compute interval type
     result.intervaltype(Interval._ComputeIntervalType(a.intervaltype(),b.intervaltype()));
-    // Compute decoration
-    let decoration=Math.min(a.intervaldecoration(),b.intervaldecoration());
-    if(!Number.isFinite(xleft)&&!Number.isFinite(xright))
-        decoration=Math.min(decoration,Interval._DAC);
-    if(xleft!=0 && Math.abs(xleft)<Number.MIN_VALUE || xright!=0 && Math.abs(xright)<Number.MIN_VALUE)
-        decoration=Math.min(decoration,Interval._TRV);
+    // Compute decoration: an unbounded result (overflow) is at most DAC
+    let decoration = Math.min(a.intervaldecoration(), b.intervaldecoration());
+    if (!Number.isFinite(xleft) || !Number.isFinite(xright))
+        decoration = Math.min(decoration, Interval._DAC);
     result.intervaldecoration(decoration);
     return result;
 	}
@@ -1280,43 +1419,25 @@ Interval.sub=function(a,b) {
 /// @returns {Interval}
 // mul function
 Interval.mul=function(a,b) {
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
-    if (!(b instanceof Interval)) b = new Interval(b);
+    a = Interval._arg(a); b = Interval._arg(b);
     if (a.isNaI() || b.isNaI())
         return Interval.NaI();
-
-    function multiply(x,y) 
-	{
-		let [res,err]= Interval._twoproduct(x, y); 
-        let left=res;
-        let right=res;
-		if (err < 0)
-			left = Math.pred(left);
-		if (err > 0)
-			right = Math.succ(right);
-		return new Interval(left,right);
-	};
     // Handle EMPTY interval first
 	if (a.isEmpty()) return a;
-	if (b.isEmpty()) return b;                     
-	// Neither a or b is [EMPTY]
-    let t1=multiply(a.left,b.right).toArray();
-    let t2=multiply(a.left,b.left).toArray();
-    let t3=multiply(a.right,b.left).toArray();
-    let t4=multiply(a.right,b.right).toArray();
-    let left=Math.min(t1[0], t2[0], t3[0], t4[0]);
-    let right=Math.max(t1[1],t2[1],t3[1],t4[1]);
-    let result=new Interval(left,right)
-    // Compute interval type
-    result.intervaltype(Interval._ComputeIntervalType(a.intervaltype(),b.intervaltype()));
-    // Set decoration
+	if (b.isEmpty()) return b;
+    // The bounds are the smallest and largest of the four endpoint products, rounded outward.
+    // 0 times infinity is 0 here (IEEE 1788), so [0,1]*[1,inf] = [0,inf].
+    const [a1, a2] = a.toArray(), [b1, b2] = b.toArray();
+    const D = Interval._mulRound;
+    let left = Math.min(D(a1, b1, false), D(a1, b2, false), D(a2, b1, false), D(a2, b2, false));
+    let right = Math.max(D(a1, b1, true), D(a1, b2, true), D(a2, b1, true), D(a2, b2, true));
+    // The result is closed: the ends swap with the signs, so an open end of a or b need not give an
+    // open end of the product ([0,1]*(0,1] contains 0). A closed result is always a valid enclosure.
+    let result = new Interval(left, right);
+    // Set decoration: an unbounded result (overflow) is at most DAC
 	let decoration = Math.min(a.intervaldecoration(), b.intervaldecoration());
-	// However if underflow or overflow then change it to DAC or TRV
-	 if(!Number.isFinite(left)&&!Number.isFinite(right))
-        decoration=Math.min(decoration,Interval._DAC);
-    if(left!=0 && Math.abs(left)<Number.MIN_VALUE || right!=0 && Math.abs(right)<Number.MIN_VALUE)
-        decoration=Math.min(decoration,Interval._TRV);
+    if (!Number.isFinite(left) || !Number.isFinite(right))
+        decoration = Math.min(decoration, Interval._DAC);
     result.intervaldecoration(decoration);
     return result;
 	}
@@ -1330,58 +1451,45 @@ Interval.mul=function(a,b) {
 /// @param {Interval} b
 /// @returns {Interval}
 // div function
-Interval.div=function(a,b) { 
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
-    if (!(b instanceof Interval)) b = new Interval(b);
-    
-    function inverse(y, wantUpper) {
-    let result = 1.0 / y;
-    // Preserve NaN/Infinity behavior
-    if (!Number.isFinite(result) || Number.isNaN(result)) return result;
-    // r = 1 - result*y
-    const r = -Math.fma(result, y, -1);
-    if (r === 0) return result; // exact
-    if (y > 0) {
-        // r > 0 => result too small, r < 0 => result too large
-        if (wantUpper && r > 0) result = Math.succ(result);
-        if (!wantUpper && r < 0) result = Math.pred(result);
-    } else { // y < 0
-        // sign flips: r > 0 => result too large, r < 0 => result too small
-        if (wantUpper && r < 0) result = Math.succ(result);
-        if (!wantUpper && r > 0) result = Math.pred(result);
-    }
-    return result;
-    }
-
-    // Handle EMPTY interval first
+Interval.div=function(a,b) {
+    a = Interval._arg(a); b = Interval._arg(b);
+    if (a.isNaI() || b.isNaI())
+        return Interval.NaI();
 	if (a.isEmpty()) return a;
-	if (b.isEmpty()) return b;                     
-	// Neither a or b is [EMPTY]
-    
-    let result;
-    let ba = b.toArray(); // [inf, sup]
-    // If divisor includes 0, result is unbounded, degrade to TRV
-    if (ba[0] <= 0 && ba[1] >= 0) {
-        let result = new Interval(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY);
-        result.intervaltype(Interval._ComputeIntervalType(a.intervaltype(), b.intervaltype()));
-        let decoration = Math.min(a.intervaldecoration(), b.intervaldecoration());
-        decoration = Math.min(decoration, Interval._TRV);
-        result.intervaldecoration(decoration);
-        return result;
-    }
+	if (b.isEmpty()) return b;
 
-   	// neither b.inf() or b.sup() is zero
-    let left=inverse(ba[1],false);
-    let right=inverse(ba[0],true);
-    result=new Interval(left,right);
-    result=Interval.mul(a,result);
-    // Compute interval type
-    result.intervaltype(Interval._ComputeIntervalType(a.intervaltype(),b.intervaltype()));
-    // Set decoration
+    const [a1, a2] = a.toArray(), [b1, b2] = b.toArray();
+    // The result is closed, as for mul()
     let decoration = Math.min(a.intervaldecoration(), b.intervaldecoration());
-    if(ba[0]<0 && ba[1]>0) // Division spans zero
-        decoration=Math.min(decoration,Interval._TRV);
+    const NEG = Number.NEGATIVE_INFINITY, POS = Number.POSITIVE_INFINITY, Q = Interval._divRound;
+    let left, right;
+    if (b1 > 0 || b2 < 0) {
+        // 0 is not in b: the bounds are among the four endpoint quotients (inf/inf corners carry no information)
+        const lo = [Q(a1, b1, false), Q(a1, b2, false), Q(a2, b1, false), Q(a2, b2, false)].filter(v => !Number.isNaN(v));
+        const hi = [Q(a1, b1, true), Q(a1, b2, true), Q(a2, b1, true), Q(a2, b2, true)].filter(v => !Number.isNaN(v));
+        left = Math.min(...lo); right = Math.max(...hi);
+    } else {
+        // 0 is in b: the division is not defined everywhere (TRV). IEEE 1788 cases:
+        decoration = Math.min(decoration, Interval._TRV);
+        if (b1 === 0 && b2 === 0) {                        // x/[0,0] is empty
+            let e = new Interval();
+            e.intervaldecoration(Interval._TRV);
+            return e;
+        }
+        if (a1 <= 0 && a2 >= 0) { left = NEG; right = POS; }
+        else if (a2 < 0) {
+            if (b1 === 0) { left = NEG; right = Q(a2, b2, true); }
+            else if (b2 === 0) { left = Q(a2, b1, false); right = POS; }
+            else { left = NEG; right = POS; }              // two pieces, the hull is everything
+        } else {                                           // a1 > 0
+            if (b1 === 0) { left = Q(a1, b2, false); right = POS; }
+            else if (b2 === 0) { left = NEG; right = Q(a1, b1, true); }
+            else { left = NEG; right = POS; }
+        }
+    }
+    let result = new Interval(left, right);
+    if (!Number.isFinite(left) || !Number.isFinite(right))
+        decoration = Math.min(decoration, Interval._DAC);
     result.intervaldecoration(decoration);
 	return result;
 }
@@ -1389,11 +1497,11 @@ Interval.div=function(a,b) {
 //  do a % b function for intervals as 
 // a-trunc(a/b)*b
  Interval.mod=function(a,b) {
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
-    if (!(b instanceof Interval)) b = new Interval(b);
+    a = Interval._arg(a); b = Interval._arg(b);
     if (a.isNaI() || b.isNaI())
         return Interval.NaI();
+    if (a.isEmpty() || b.isEmpty())
+        return new Interval();
 
 	let tc=Interval.div(a,b);
 	tc=Interval(Math.trunc(tc.leftinterval()),Math.trunc(tc.rightinterval()));
@@ -1420,6 +1528,7 @@ Interval.sqrt=function(a) {
     let leftadjust=Math.max(a.inf(),0);
     let left=Math.sqrt(leftadjust);
     let r=-Math.fma(left,left,-leftadjust);
+    if (leftadjust > 0 && leftadjust < Interval._tiny) r = -1;   // the fma test is not reliable near underflow
   	if(!(Number.isFinite(left)||Number.isFinite(a.inf())))
         r=0; // When both are infinity
     if(r<0)
@@ -1432,6 +1541,7 @@ Interval.sqrt=function(a) {
         r=0; // when both are infinity
     else
        r=-Math.fma(right,right,-rightadjust);
+    if (rightadjust > 0 && rightadjust < Interval._tiny) r = 1;  // the fma test is not reliable near underflow
     if(r>0)
         right=Math.nextafter(right,Number.POSITIVE_INFINITY);
  
@@ -1443,31 +1553,22 @@ Interval.sqrt=function(a) {
 	}
 // sqr(a) function a*a
 Interval.sqr=function(a) {
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
+    a = Interval._arg(a);
     if (a.isNaI())
         return Interval.NaI();
-
-    if(a.intervaltype()==Interval._EMPTY ) // Empty set?
-        return new Interval();// Return the EMPTY interval 
-    // Find leftinterval bound
-    let left=a.inf();
-    let right=a.sup();
-    left*=left;
-    right*= right;
-    let resultleft=0;
-    let resultright=Math.max(left,right);
-    // Contained mo zero?
-	if ( a.inf()>0  && a.sup()>0)
-		resultleft=Math.min(left,right);
-    
-    let result=new Interval(resultleft,resultright);
-    result.intervaldecoration(a.intervaldecoration());
-    // However if underflow or overflow then change it to DAC or TRV
-	if (!Number.isFinite(Math.abs(resultleft)) || !Number.isFinite(Math.abs(resultright)))
-		result.intervaldecoration(Math.min(result.intervaldecoration(), Interval._DAC));
-	 if(resultleft!=0 && Math.abs(resultleft)<Number.MIN_VALUE || resultright!=0 && Math.abs(resultright)<Number.MIN_VALUE)
-        result.decoration(Math.min(result.decoration(),Interval._TRV));    
+    if (a.isEmpty())
+        return new Interval();// Return the EMPTY interval
+    const [l, r] = a.toArray();
+    const mig = (l <= 0 && r >= 0) ? 0 : Math.min(Math.abs(l), Math.abs(r));
+    const mag = Math.max(Math.abs(l), Math.abs(r));
+    // Rounded outward; the lower bound is 0 when the interval contains 0 (sqr([-3,-2]) = [4,9])
+    const lo = mig === 0 ? 0 : Math.max(0, Interval._mulRound(mig, mig, false));
+    const hi = Interval._mulRound(mag, mag, true);
+    let result = new Interval(lo, hi);
+    let decoration = a.intervaldecoration();
+    if (!Number.isFinite(hi))
+        decoration = Math.min(decoration, Interval._DAC);
+    result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -1498,16 +1599,14 @@ Interval.sqr=function(a) {
 /// @returns {boolean} True if intervals are exactly equal
 // Comparison, subset, intersection and union
 Interval.equal = function(a, b) {
-    // Convert to Interval if needed
-    if (!(a instanceof Interval)) a = new Interval(a);
-    if (!(b instanceof Interval)) b = new Interval(b);
+    a = Interval._arg(a); b = Interval._arg(b);
     if (a.isNaI() || b.isNaI()) return false;
     if (a.isEmpty() && b.isEmpty()) return true;
     if (a.isEmpty() || b.isEmpty()) return false;
+    // 02.05: compares the open/closed ends (leftInclusive/rightInclusive were never set, so [1,2] == (1,2))
     return a.inf() === b.inf() &&
            a.sup() === b.sup() &&
-           a.leftInclusive === b.leftInclusive &&
-           a.rightInclusive === b.rightInclusive;
+           a.intervaltype() === b.intervaltype();
 }
 
 /// @brief Test exact interval inequality (logical negation of Interval.equal()).
@@ -1923,30 +2022,21 @@ Interval.hull = function (a, b) {
 // exp(x) interval function
 Interval.exp=function(x)
 	{
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
    	let [l,r]= x.toArray();
-	let leftexp=Math.exp(l);
-	let rightexp=Math.exp(r);
-
-	// Directly handle the special cases with exact values
-	if (l == 0) leftexp = 1; // e^0 = 1, exact
-	else leftexp = Math.pred(leftexp); // Adjust unless it's a special case
-
-	if (r == 0) rightexp = 1; // e^0 = 1, exact
-	else rightexp = Math.succ(rightexp); // Adjust unless it's a special case
-
-	// Create and return the interval from the calculated or adjusted values
-	let result=new Interval(leftexp, rightexp); 
+	// e^0 = 1 is exact, otherwise one ulp outward. exp(x) > 0, so the lower bound is at least 0.
+	let leftexp  = (l == 0) ? 1 : Math.max(0, Interval._lo(Math.exp(l)));
+	let rightexp = (r == 0) ? 1 : Interval._hi(Math.exp(r));
+	let result=new Interval(leftexp, rightexp);
     // set the proper interval decoration
-	result.intervaldecoration(x.intervaldecoration());
-    if(!(Number.isFinite(rightexp) && Number.isFinite(leftexp)))
-		result.intervaldecoration(Math.min(result.intervaldecoration(), Interval._DAC));
+	let decoration = x.intervaldecoration();
+    if (!Number.isFinite(rightexp))
+		decoration = Math.min(decoration, Interval._DAC);
+    result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -1970,38 +2060,29 @@ Interval.exp=function(x)
 /// @returns {Interval} Interval enclosure of log(x)
 // log(x) interval function
 Interval.log=function(x) {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
     let [l,r]=x.toArray();
-	// Early return for intervals that start with negative or zero
-	if ( r <= 0)
-		return Interval.NaI(); // Entire interval is undefined for x <= 0
-
-	// Initialize lower and upper with direct log calculations or -INFINITY for l <= 0
-	let lower=(l <= 0) ? Number.NEGATIVE_INFINITY : Math.log(l);
-	let upper=Math.log(r);
-
-	// Apply shortcuts for well-known constants, adjusting for precision
-	if (l == 1) lower = 0;
-	else lower = Math.pred(lower); // Adjust for precision if not a shortcut value
-
-	if (r == 1) upper = 0;
-	else upper = Math.succ(upper); // Adjust for precision if not a shortcut value
-
-	// Ensure lower is not mistakenly set to a non-NaN value when l <= 0
-	if (l <= 0 && r > 0) 
-		lower = Number.NEGATIVE_INFINITY;
-
-	let result=new Interval(lower, upper); 
-    // set the proper interval decoration
-	result.intervaldecoration(x.intervaldecoration());
-	if (x.inf() < 0) // was x original < 0 
-		result.intervaldecoration(Math.min(result.intervaldecoration(), Interval._TRV));
+	// IEEE 1788: outside the domain x > 0 the result is the empty interval (decoration TRV)
+	if (r <= 0) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+		return e;
+    }
+	// log(1) = 0 is exact, otherwise one ulp outward; l <= 0 gives -Infinity
+	let lower = (l <= 0) ? Number.NEGATIVE_INFINITY : (l == 1) ? 0 : Interval._lo(Math.log(l));
+	let upper = (r == 1) ? 0 : Interval._hi(Math.log(r));
+	let result=new Interval(lower, upper);
+    // set the proper interval decoration: TRV when part of x is outside the domain (also x = 0)
+	let decoration = x.intervaldecoration();
+	if (l <= 0)
+		decoration = Math.min(decoration, Interval._TRV);
+    else if (!Number.isFinite(upper))
+		decoration = Math.min(decoration, Interval._DAC);
+    result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -2024,115 +2105,110 @@ Interval.log=function(x) {
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of log10(x)
 // log10(x) interval function
- Interval.log10=function(x) {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
-     if (x.isNaI())
+Interval.log10=function(x) {
+    x = Interval._arg(x);
+    if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
     let [l,r]=x.toArray();
-	// Early return for intervals that start with negative or zero
-	if ( r <= 0)
-		return Interval.NaI(); // Entire interval is undefined for x <= 0
+	// IEEE 1788: outside the domain x > 0 the result is the empty interval (decoration TRV)
+	if (r <= 0) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+		return e;
+    }
+	// log(1) = 0 is exact, otherwise one ulp outward; l <= 0 gives -Infinity
+	let lower = (l <= 0) ? Number.NEGATIVE_INFINITY : (l == 1) ? 0 : Interval._lo(Math.log10(l));
+	let upper = (r == 1) ? 0 : Interval._hi(Math.log10(r));
+	let result=new Interval(lower, upper);
+    // set the proper interval decoration: TRV when part of x is outside the domain (also x = 0)
+	let decoration = x.intervaldecoration();
+	if (l <= 0)
+		decoration = Math.min(decoration, Interval._TRV);
+    else if (!Number.isFinite(upper))
+		decoration = Math.min(decoration, Interval._DAC);
+    result.intervaldecoration(decoration);
+    return result;
+	}
 
-	// Initialize lower and upper with direct log calculations or -INFINITY for l <= 0
-	let lower=(l <= 0) ? Number.NEGATIVE_INFINITY : Math.log10(l);
-	let upper=Math.log10(r);
+/// @brief Integer power x^k of an interval for an integer k (IEEE 1788 pown), rounded outward
+///
+/// Defined for every x when k >= 0 (pown(x,0) = 1); for k < 0 it is 1/x^|k|, which is not defined at 0.
+/// @param {Interval} x
+/// @param {number} k Integer exponent
+/// @returns {Interval}
+Interval._pown = function (x, k) {
+    const [l, r] = x.toArray();
+    if (k === 0) return new Interval(1);
+    if (k < 0) return Interval.div(new Interval(1), Interval._pown(x, -k));
+    const P = Interval._ipowRound;
+    let lo, hi;
+    if (k % 2 === 1) {      // odd: increasing
+        lo = l >= 0 ? P(l, k, false) : -P(-l, k, true);
+        hi = r >= 0 ? P(r, k, true) : -P(-r, k, false);
+    } else {                // even: smallest at the point closest to 0
+        const mig = (l <= 0 && r >= 0) ? 0 : Math.min(Math.abs(l), Math.abs(r));
+        const mag = Math.max(Math.abs(l), Math.abs(r));
+        lo = mig === 0 ? 0 : P(mig, k, false);
+        hi = P(mag, k, true);
+    }
+    return new Interval(lo, hi);
+};
 
-	// Apply shortcuts for well-known constants, adjusting for precision
-	if (l == 1) lower = 0;
-	else lower = Math.pred(lower); // Adjust for precision if not a shortcut value
-
-	if (r == 1) upper = 0;
-	else upper = Math.succ(upper); // Adjust for precision if not a shortcut value
-
-	// Ensure lower is not mistakenly set to a non-NaN value when l <= 0
-	if (l <= 0 && r > 0) 
-		lower = Number.NEGATIVE_INFINITY;
-
-	let result=new Interval(lower, upper); 
-    // set the proper interval decoration
-	result.intervaldecoration(x.intervaldecoration());
-	if (x.inf() < 0) // was x original < 0 
-		result.intervaldecoration(Math.min(result.intervaldecoration(), Interval._TRV)); 
-     return result;
-}
- 
 /// @brief Power function for intervals: computes an enclosure of x^y.
 ///
 /// Behavior:
-/// - If x or y is NaI, returns NaI.
-/// - If x is empty, returns the empty interval.
-/// - If y is a point interval, uses a fast endpoint-based evaluation (pointpower).
-/// - If y is an integer interval, evaluates x^yi and x^ys and returns the hull of the results.
-/// - Otherwise falls back to x^y = exp(y * log(x)).
-///
-/// Notes:
-/// - The fast path pointpower() uses Math.pow() on endpoints and applies a nextafter()
-///   adjustment when endpoints are not integers, to reduce the risk of under-enclosure.
-/// - The general path relies on Interval.log and Interval.exp and inherits their
-///   domain handling and decoration rules (for example log(x) with x <= 0).
+/// - If x or y is NaI, returns NaI. If x or y is empty, returns the empty interval.
+/// - If y holds only integers (at most 65 of them), x^k is computed exactly rounded outward for each
+///   integer k, for any sign of x, and the hull is returned: pow([-2,3],2) = [0,9].
+/// - Otherwise x^y = exp(y*log(x)), defined for x > 0 and for x = 0 when y > 0. The part of x outside
+///   this domain is ignored and the decoration becomes TRV; when nothing is left the result is empty.
 ///
 /// @param {Interval} x Base interval
 /// @param {Interval} y Exponent interval
 /// @returns {Interval} Interval enclosure of x^y
- // pow(x) interval function
- Interval.pow=function(x,y) {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x); 
-    if (!(y instanceof Interval)) y = new Interval(y);
+Interval.pow=function(x,y) {
+    x = Interval._arg(x); y = Interval._arg(y);
     if (x.isNaI() || y.isNaI())
         return Interval.NaI();
- 
-    // x^y=exp(y*log(x)); 
-	//return Interval.exp(Interval.mul(y,Interval.log(x))); 
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty() || y.isEmpty())
         return new Interval();// Return the EMPTY interval
-     
-     // x is an interval, y is a double
-     function pointpower(x,y) {
-         // Check for special cases
-         if(y==0) // Anything to thepower of 0 is 1
-             return new Interval(1,1);
-         let [l,r]=x.toArray();
-         let lp=Math.pow(l, y);
-         let rp=Math.pow(r, y);
-
-        if (Math.floor(l) != l || Math.floor(r) != r)
-        {	// if either is not an integer then we do not have an exact power
-            lp = Math.nextafter(lp, (lp > 0) ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY);
-            rp = Math.nextafter(rp, (rp > 0) ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+    let decoration = Math.min(x.intervaldecoration(), y.intervaldecoration());
+    const [yl, yh] = y.toArray();
+    const isInt = v => Number.isFinite(v) && Math.floor(v) === v;
+    let result;
+    if (isInt(yl) && isInt(yh) && yh - yl <= 64) {
+        // Integer exponents: exact integer powers for any sign of x
+        for (let k = yl; k <= yh; ++k) {
+            const p = Interval._pown(x, k);
+            if (p.intervaldecoration() < decoration) decoration = p.intervaldecoration();
+            if (p.isEmpty()) continue;
+            result = result === undefined ? p : Interval.hull(result, p);
         }
-        // else Both are integers => trust the result
-
-        // Ensure correct interval ordering for the result
-        return new Interval(Math.min(lp, rp), Math.max(lp, rp));
+        if (result === undefined) result = new Interval();
+    } else {
+        // x^y = exp(y*log(x)) on the domain x > 0, or x = 0 with y > 0
+        const [xl, xh] = x.toArray();
+        if (xh < 0 || (xh === 0 && yh <= 0)) {
+            result = new Interval();
+            result.intervaldecoration(Interval._TRV);
+            return result;
         }
-
-	if (y.isPoint())	// is y a singleton interval?
-		return pointpower(x, y.inf());
-	if (x.isPoint())	// x is a point, y is an interval
-	{
-		// ??
-	}
-	// Both x and y are intervals
-	let [yi,ys]=y.toArray();
-	// if y is an integer?
-	if (Math.floor(yi) == yi && Math.floor(ys) == ys)
-	{ // raise to the power of an integer interval
-		let lhs=pointpower(x, yi).toArray();
-		let rhs=pointpower(x, ys).toArray();
-		return new Interval(Math.min(lhs[0],rhs[0]), Math.max(lhs[1],rhs[1]));
-	}
-
-	// Otherwise do it the hard way
-    let result=Interval.exp(Interval.mul(y,Interval.log(x))); 
+        if (xl < 0 || (xl <= 0 && yl <= 0))
+            decoration = Math.min(decoration, Interval._TRV);
+        const xp = new Interval(Math.max(xl, 0), xh);
+        result = Interval.exp(Interval.mul(y, Interval.log(xp)));
+        if (xh === 0) result = new Interval(0);                 // 0^y = 0 for y > 0
+        else if (xl <= 0 && yl > 0) result = new Interval(0, result.sup());
+    }
+    if (!result.isEmpty() && (!Number.isFinite(result.inf()) || !Number.isFinite(result.sup())))
+        decoration = Math.min(decoration, Interval._DAC);
+    result.intervaldecoration(Math.min(decoration, result.isEmpty() ? Interval._TRV : decoration));
     return result;
  	}
- 
- 
+
+
 //////////////////////////////////////////////////////////////////////////
 //
 // Trigonmetric Interval functions
@@ -2164,56 +2240,32 @@ Interval.log=function(x) {
 ///
 /// @param {Interval} x Input interval (radians)
 /// @returns {Interval} Interval enclosure of sin(x)
-Interval.sin=function(x) 
-{       
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+Interval.sin=function(x)
+{
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-    const pi = Math.PI;
-    const twopi=2.0*pi;
-    var l=x.leftinterval();
-    var r=x.rightinterval(); 
-
-	// If the interval width is >= 2pi, the sine function covers the full range [-1, 1]
-	if (r - l >= twopi) 
-		return new Interval(-1.0, 1.0);
-
-	// Calculate sine values at the interval's endpoints
-	const sin_l=Math.sin(l);
-	const sin_r=Math.sin(r);
-
-	// Check for critical points within the interval
-	var sin_min=Math.min(sin_l, sin_r);
-	var sin_max=Math.max(sin_l, sin_r);
-
-	// Check passing critical ponts by normalizing l and r 
-	l=l % twopi; // Normalize l within a single period
-	r=l + (x.rightinterval()-x.leftinterval())%twopi; // Calculate r based on l and the interval width
-	// Normalize angle to be within [0, 2*pi)
-	if (l < 0)	l += twopi;
-	if (r >= twopi)	r -= twopi;
-	if (l <= 0.5*pi && 0.5*pi <= r) 
-		sin_max = 1; // pi/2 is within interval
-	if (l <= 1.5 * pi && 1.5 * pi <= r) 
-		sin_min = -1; // 3*pi/2 is within interval
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	if (sin_min != -1  && sin_min != 0 )
-		sin_min = Interval.pred(sin_min);
-	if( sin_max != 1 && sin_max != 0 )
-		sin_max= Interval.succ(sin_max);
-
-	// Create and return the interval based on calculated min and max sine values
-	let result = new Interval(sin_min, sin_max);
+    const [l, r] = x.toArray();
+    const pi = Math.PI, twopi = 2 * Math.PI;
+    let result;
+    if (!(r - l < twopi)) result = new Interval(-1, 1);      // a full period (also for infinite bounds)
+    else {
+        // The endpoint values, one ulp outward (sin(0) = 0 is exact)
+        const sl = Math.sin(l), sr = Math.sin(r);
+        let lo = Math.min(l === 0 ? 0 : Interval._lo(sl), r === 0 ? 0 : Interval._lo(sr));
+        let hi = Math.max(l === 0 ? 0 : Interval._hi(sl), r === 0 ? 0 : Interval._hi(sr));
+        // The extremes inside: +1 at pi/2 + 2k*pi, -1 at -pi/2 + 2k*pi
+        if (Interval._hits(l, r, 0.5 * pi, twopi)) hi = 1;
+        if (Interval._hits(l, r, -0.5 * pi, twopi)) lo = -1;
+        result = new Interval(Math.max(lo, -1), Math.min(hi, 1));
+    }
     // set the proper interval decoration
 	result.intervaldecoration(x.intervaldecoration());
     return result;
 }
- 
+
 /// @brief Cosine of an interval, enclosure of cos(x) for all x in the input interval.
 ///
 /// Behavior:
@@ -2234,49 +2286,25 @@ Interval.sin=function(x)
 /// @returns {Interval} Interval enclosure of cos(x)
 Interval.cos=function(x)
 {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	const pi = Math.PI;
-    const twopi=2*pi;
-	var l=x.leftinterval();
-    var r=x.rightinterval();
-    
-    // If the interval width is >= 2pi, the cos function covers the full range [-1, 1]
-	if (r - l >= twopi)
-		return new Interval(-1,1);
-
-	// Calculate cosine values at the interval's endpoints
-	const cos_l=Math.cos(l);
-	const cos_r=Math.cos(r);
-
-	// Check for critical points within the interval
-    var cos_min=Math.min(cos_l, cos_r);
-	var cos_max=Math.max(cos_l, cos_r);
-	
-	// Check passing critical ponts by normalizing l and r 
-	l = l % twopi; // Normalize l within a single period
-	r = l + (x.rightinterval()-x.leftinterval()) % twopi; // Calculate r based on l and the interval width
-	// Normalize angles to be within [0, 2*pi)
-	if (l < 0) 	l += twopi;
-	if (r >= twopi)	r -= twopi;
-	if (r<l) 
-		cos_max = 1.0; // 0 or 2*pi is within interval
-	if(l<=pi && r >= pi)
-		cos_min = -1; // pi is within interval
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	if (cos_min != -1 && cos_min != 0 )
-		cos_min = Interval.pred(cos_min);
-	if (cos_max !=1 && cos_max != 0 )
-		cos_max = Interval.succ(cos_max);
-
-	// Create and return the interval based on calculated min and max cosine values
-	let result= new Interval(cos_min, cos_max);
+    const [l, r] = x.toArray();
+    const pi = Math.PI, twopi = 2 * Math.PI;
+    let result;
+    if (!(r - l < twopi)) result = new Interval(-1, 1);      // a full period (also for infinite bounds)
+    else {
+        // The endpoint values, one ulp outward (cos(0) = 1 is exact)
+        const cl = Math.cos(l), cr = Math.cos(r);
+        let lo = Math.min(l === 0 ? 1 : Interval._lo(cl), r === 0 ? 1 : Interval._lo(cr));
+        let hi = Math.max(l === 0 ? 1 : Interval._hi(cl), r === 0 ? 1 : Interval._hi(cr));
+        // The extremes inside: +1 at 2k*pi, -1 at pi + 2k*pi
+        if (Interval._hits(l, r, 0, twopi)) hi = 1;
+        if (Interval._hits(l, r, pi, twopi)) lo = -1;
+        result = new Interval(Math.max(lo, -1), Math.min(hi, 1));
+    }
     // set the proper interval decoration
 	result.intervaldecoration(x.intervaldecoration());
     return result;
@@ -2301,45 +2329,22 @@ Interval.cos=function(x)
 /// @returns {Interval} Interval enclosure of tan(x)
 Interval.tan=function(x)
 {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	const pi = Math.PI;
-    const twopi=2*pi;
-	var l=x.leftinterval() % twopi; // Normalize l within a single period
-	var r=(l + (x.rightinterval() - x.leftinterval()))% twopi; // Calculate r based on l and the interval width
-	
-	// Normalize angles to be within [0, 2*pi)
-	if (l < 0) l += twopi;
-	if (r >= twopi) r -= twopi;
-
-	// Check if the interval includes a vertical asymptote
-	if (x.rightinterval() - x.leftinterval() >= pi || (Math.floor((l + 0.5*pi) / pi) != Math.floor((r + 0.5*pi ) / pi))) {
-		// The function covers an entire period or crosses an asymptote, range is all real numbers
-		return new Interval(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY);
-	}
-
-	// Calculate tangent values at the interval's endpoints
-	const tan_l=Math.tan(x.leftinterval());
-	const tan_r=Math.tan(x.rightinterval());
-
-	// Given the properties of tan(x), if the interval does not include an asymptote,
-	// the minimum and maximum can be directly computed from the interval's endpoints.
-	var tan_min=Math.min(tan_l, tan_r);
-	var tan_max=Math.max(tan_l, tan_r);
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	if (tan_min != pi)
-		tan_min = Interval.pred(tan_min);
-	if (tan_max != pi)
-		tan_max = Interval.succ(tan_max);
-
-	// Create and return the interval based on calculated min and max tangent values
-	let result=new Interval(tan_min, tan_max);
+    const [l, r] = x.toArray();
+    const pi = Math.PI;
+    // A pole pi/2 + k*pi inside (or within a few ulps): the result is everything and tan is not
+    // defined everywhere on x, so the decoration is TRV
+    if (!(r - l < pi) || Interval._hits(l, r, 0.5 * pi, pi)) {
+        let result = Interval.entire();
+        result.intervaldecoration(Math.min(x.intervaldecoration(), Interval._TRV));
+        return result;
+    }
+    // tan is increasing between poles: the endpoint values, one ulp outward (tan(0) = 0 is exact)
+	let result = new Interval(l === 0 ? 0 : Interval._lo(Math.tan(l)), r === 0 ? 0 : Interval._hi(Math.tan(r)));
     // set the proper interval decoration
 	result.intervaldecoration(x.intervaldecoration());
     return result;
@@ -2366,37 +2371,27 @@ Interval.tan=function(x)
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of asin(x)
 Interval.asin=function(x)
-{   
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+{
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	// Check if the input interval exceeds the domain of arcsin
-	if (x.leftinterval() < -1 || x.rightinterval() > 1)
-    {
-        // arcsin is undefined for values outside the interval[-1, 1]
-		// return the empty interval and set decoration to ILL
-		return Interval.NaI();
-        }
-	// Calculate arcsin values at the interval's endpoints
-	const asin_l=Math.asin(x.leftinterval());
-	const asin_r=Math.asin(x.rightinterval()); 
-
-	// Ensure the interval is correctly oriented
-	var asin_min=Math.min(asin_l, asin_r);
-	var asin_max=Math.max(asin_l, asin_r);
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	asin_min = Interval.pred(asin_min);
-	asin_max = Interval.succ(asin_max);
-
-	// Since arcsin is monotonically increasing in its domain, we directly return the interval
-	let result=new Interval(asin_min, asin_max);
-    // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    let [l, r] = x.toArray();
+    let decoration = x.intervaldecoration();
+    // IEEE 1788: only the part of x inside the domain [-1,1] counts; outside it the result is empty (TRV)
+    if (r < -1 || l > 1) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+        return e;
+    }
+    if (l < -1 || r > 1) {
+        decoration = Math.min(decoration, Interval._TRV);
+        l = Math.max(l, -1); r = Math.min(r, 1);
+    }
+    // asin is increasing: the endpoint values, one ulp outward (asin(0) = 0 is exact)
+    let result = new Interval(l === 0 ? 0 : Interval._lo(Math.asin(l)), r === 0 ? 0 : Interval._hi(Math.asin(r)));
+    result.intervaldecoration(decoration);
     return result;
 }
 
@@ -2421,34 +2416,26 @@ Interval.asin=function(x)
 /// @returns {Interval} Interval enclosure of acos(x)
 Interval.acos=function(x)
 {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	// Check if the input interval exceeds the domain of arcsin
-	if (x.leftinterval() < -1 || x.rightinterval() > 1)
-        {// return the empty interval and set decoration to ILL
-		return Interval.NaI();
-        }
-	// Calculate arcsin values at the interval's endpoints
-	const acos_l=Math.acos(x.leftinterval());
-	const acos_r=Math.acos(x.rightinterval()); 
-
-	// Ensure the interval is correctly oriented
-	var acos_min=Math.min(acos_l, acos_r);
-	var acos_max=Math.max(acos_l, acos_r);
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	acos_min = Interval.pred(acos_min);
-	acos_max = Interval.succ(acos_max);
-
-	// Since arcsin is monotonically increasing in its domain, we directly return the interval
-	let result=new Interval(acos_min, acos_max);
-    // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    let [l, r] = x.toArray();
+    let decoration = x.intervaldecoration();
+    // IEEE 1788: only the part of x inside the domain [-1,1] counts; outside it the result is empty (TRV)
+    if (r < -1 || l > 1) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+        return e;
+    }
+    if (l < -1 || r > 1) {
+        decoration = Math.min(decoration, Interval._TRV);
+        l = Math.max(l, -1); r = Math.min(r, 1);
+    }
+    // acos is decreasing: the endpoint values swap, one ulp outward (acos(1) = 0 is exact)
+    let result = new Interval(r === 1 ? 0 : Math.max(0, Interval._lo(Math.acos(r))), l === 1 ? 0 : Interval._hi(Math.acos(l)));
+    result.intervaldecoration(decoration);
     return result;
 }
 
@@ -2470,96 +2457,54 @@ Interval.acos=function(x)
 /// @returns {Interval} Interval enclosure of atan(x)
 Interval.atan=function(x)
 {
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	// Calculate arcsin values at the interval's endpoints
-	const atan_l=Math.atan(x.leftinterval());
-	const atan_r=Math.atan(x.rightinterval()); 
-
-	// Ensure the interval is correctly oriented
-	var atan_min=Math.min(atan_l, atan_r);
-	var atan_max=Math.max(atan_l, atan_r);
-
-	// Established a safety interval around the result to ensure correct bound for the computation
-	atan_min = Interval.pred(atan_min);
-	atan_max = Interval.succ(atan_max);
-
-	// Since arcsin is monotonically increasing in its domain, we directly return the interval
-	let result=new Interval(atan_min, atan_max);
-    // set the proper interval decoration 
+    const [l, r] = x.toArray();
+    // atan is increasing: the endpoint values, one ulp outward (atan(0) = 0 is exact)
+    let result = new Interval(l === 0 ? 0 : Interval._lo(Math.atan(l)), r === 0 ? 0 : Interval._hi(Math.atan(r)));
+    // set the proper interval decoration
 	result.intervaldecoration(x.intervaldecoration());
 	return result;
 }
 
 /// @brief Two-argument arctangent atan2(y, x) for intervals.
 ///
-/// Computes an enclosure of atan2(Y, X) for Y in y and X in x.
-/// The implementation currently reduces to endpoint evaluation after converting
-/// both operands to closed intervals via Interval.toClose().
+/// Computes an enclosure of atan2(Y, X) for all Y in y and X in x, in the range [-pi, pi].
 ///
-/// Behavior:
-/// - If x or y is NaI, returns NaI.
-/// - If both x and y are point intervals, evaluates a scalar helper and returns its result.
-/// - Otherwise evaluates combinations of endpoints to obtain a bounding interval.
-///
-/// Notes:
-/// - The helper intervalatan2 implements quadrant corrections using:
-///     atan2(y,x) = atan(y/x) adjusted by ±π when x < 0,
-///     and ±π/2 when x == 0.
-/// - The case x == 0 and y == 0 returns the empty interval (treated as undefined).
-///
-/// Decoration:
-/// - This implementation does not currently propagate decorations from x and y.
-///   If you want IEEE1788-style propagation, apply min(x.decoration, y.decoration)
-///   and degrade to TRV for undefined subcases.
+/// - If x or y is NaI, returns NaI. If x or y is empty, returns the empty interval.
+/// - If the box x*y crosses the branch cut (some X < 0 and Y has values below and at or above 0),
+///   the angles reach both -pi and pi, so the result is [-pi, pi].
+/// - Otherwise the angle is continuous on the box and its extremes are at the corners.
+/// - atan2(0,0) is not defined: when the box contains the origin the decoration is TRV.
 ///
 /// @param {Interval} y Y interval
 /// @param {Interval} x X interval
 /// @returns {Interval} Interval enclosure of atan2(y, x)
 Interval.atan2=function(y,x)
 	{
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
-    if (!(y instanceof Interval)) y = new Interval(y);
+    x = Interval._arg(x); y = Interval._arg(y);
     if (x.isNaI() || y.isNaI())
         return Interval.NaI();
-
-    var low,high,tx,ty;
-	// x>0: atan2(y,x);
-	// x<0&&y>=0: atan2(y,x)+pi
-	// x<0&&y<0: atan2(y,x)-pi
-	// x==0&&y>0: pi/2
-	// x==0**y<0:-pi/2
-	// x==0&&y==0: undefined
-	function intervalatan2(y,x)
-		{var pi=Interval.PI,u;
-		if(x==0)
-			{// x==0
-			if(y==0)
-				return new Interval(); // return undefined
-			u=Interval.mul(pi,Interval(0.5));
-				if(y<0) u=u.neg();
-			}
-		else // x !=0
-			{u=Interval.atan(Interval.div(Interval(y),Interval(x)));
-			if(x<0)
-				if(y<0)
-					u=Interval.sub(u,pi);
-			 	else
-					u=Interval.add(u,pi);
-			}
-		return u;
-		}
-	tx=Interval.toClose(x); ty=Interval.toClose(y);
-	if(tx.leftinterval()==tx.rightinterval()) 
-		if(ty.leftinterval()==ty.rightinterval()) return intervalatan2(ty.leftinterval(),tx.leftinterval());
-	low=intervalatan2(ty.leftinterval(),tx.rightinterval()).leftinterval(); high=intervalatan2(ty.rightinterval(),tx.leftinterval()).rightinterval();
-	return new Interval(low,high);
+    if (x.isEmpty() || y.isEmpty())
+        return new Interval();
+    const [x1, x2] = x.toArray(), [y1, y2] = y.toArray();
+    const PIUP = Interval.PI.sup();
+    let decoration = Math.min(x.intervaldecoration(), y.intervaldecoration());
+    if (x1 <= 0 && x2 >= 0 && y1 <= 0 && y2 >= 0)
+        decoration = Math.min(decoration, Interval._TRV);       // contains the origin
+    let result;
+    if (x1 < 0 && y1 < 0 && y2 >= 0)
+        result = new Interval(-PIUP, PIUP);                     // crosses the branch cut
+    else {
+        // Math.atan2 can be off by more than one ulp, so the corners are widened by two
+        const c = [Math.atan2(y1, x1), Math.atan2(y1, x2), Math.atan2(y2, x1), Math.atan2(y2, x2)];
+        result = new Interval(Math.max(-PIUP, Interval._lo2(Math.min(...c))), Math.min(PIUP, Interval._hi2(Math.max(...c))));
+    }
+    result.intervaldecoration(decoration);
+    return result;
 	}
 
  
@@ -2590,19 +2535,20 @@ Interval.atan2=function(y,x)
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of sinh(x)
-Interval.sinh=function(x) // Use the identity. sinh(x)=0.5*(exp(x)-1/exp(x))
-	{   
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+Interval.sinh=function(x)
+	{
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-     var e=Interval.exp(x);
-	let result=Interval.mul(Interval(0.5),Interval.sub(e,Interval.div(Interval(1),e)));
-    // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    const [l, r] = x.toArray();
+    // sinh is increasing: the endpoint values, two ulps outward (sinh(0) = 0 is exact)
+    let result = new Interval(l === 0 ? 0 : Interval._lo2(Math.sinh(l)), r === 0 ? 0 : Interval._hi2(Math.sinh(r)));
+    let decoration = x.intervaldecoration();
+    if (!Number.isFinite(result.inf()) || !Number.isFinite(result.sup()))
+        decoration = Math.min(decoration, Interval._DAC);
+	result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -2621,19 +2567,22 @@ Interval.sinh=function(x) // Use the identity. sinh(x)=0.5*(exp(x)-1/exp(x))
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of cosh(x)
-Interval.cosh=function(x) // Use the identity. cosh(x)=0.5*(exp(x)+1/exp(x))
+Interval.cosh=function(x)
 	{
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-    var e=Interval.exp(x);
-	let result=Interval.mul(Interval(0.5),Interval.add(e,Interval.div(Interval(1),e)));
-     // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    const [l, r] = x.toArray();
+    // cosh is smallest at 0 (cosh(0) = 1) and grows with |x|: two ulps outward
+    const mig = (l <= 0 && r >= 0) ? 0 : Math.min(Math.abs(l), Math.abs(r));
+    const mag = Math.max(Math.abs(l), Math.abs(r));
+    let result = new Interval(mig === 0 ? 1 : Math.max(1, Interval._lo2(Math.cosh(mig))), Interval._hi2(Math.cosh(mag)));
+    let decoration = x.intervaldecoration();
+    if (!Number.isFinite(result.sup()))
+        decoration = Math.min(decoration, Interval._DAC);
+	result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -2653,18 +2602,16 @@ Interval.cosh=function(x) // Use the identity. cosh(x)=0.5*(exp(x)+1/exp(x))
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of tanh(x)
-Interval.tanh=function(x) // Use the identity. tanh(x)=(exp(x)-1/exp(x))/(exp(x)+1/exp(x))=(exp(x)^2-1)/(exp(x)^2+1)
+Interval.tanh=function(x)
 	{
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-    var e=Interval.exp(x); e=Interval.mul(e,e);
-	let result=Interval.div(Interval.sub(e,Interval.one),Interval.add(e,Interval.one));
-     // set the proper interval decoration 
+    const [l, r] = x.toArray();
+    // tanh is increasing with values in [-1,1]: two ulps outward (tanh(0) = 0 is exact)
+    let result = new Interval(l === 0 ? 0 : Math.max(-1, Interval._lo2(Math.tanh(l))), r === 0 ? 0 : Math.min(1, Interval._hi2(Math.tanh(r))));
 	result.intervaldecoration(x.intervaldecoration());
     return result;
 	}
@@ -2684,17 +2631,16 @@ Interval.tanh=function(x) // Use the identity. tanh(x)=(exp(x)-1/exp(x))/(exp(x)
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of asinh(x)
-Interval.asinh=function(x) // Use the identity. asinh(x)=Ln(x+sqrt(x^2+1))
-	{  
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+Interval.asinh=function(x)
+	{
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	let result=Interval.log(Interval.add(x,Interval.sqrt(Interval.add(Interval.mul(x,x),Interval(1)))));
-     // set the proper interval decoration 
+    const [l, r] = x.toArray();
+    // asinh is increasing: the endpoint values, two ulps outward (asinh(0) = 0 is exact)
+    let result = new Interval(l === 0 ? 0 : Interval._lo2(Math.asinh(l)), r === 0 ? 0 : Interval._hi2(Math.asinh(r)));
 	result.intervaldecoration(x.intervaldecoration());
     return result;
 	}
@@ -2718,19 +2664,25 @@ Interval.asinh=function(x) // Use the identity. asinh(x)=Ln(x+sqrt(x^2+1))
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of acosh(x)
-Interval.acosh=function(x) // Use the identity. acosh(x)=Ln(x+sqrt(x^2-1))
-	{ 
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+Interval.acosh=function(x)
+	{
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-    if(x.leftinterval()<1) return new Interval.NaI();
-	 let result=Interval.log(Interval.add(x,Interval.sqrt(Interval.sub(Interval.mul(x,x),Interval(1)))));
-     // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    let [l, r] = x.toArray();
+    let decoration = x.intervaldecoration();
+    // IEEE 1788: the domain is [1,inf); outside it the result is empty (TRV)
+    if (r < 1) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+        return e;
+    }
+    if (l < 1) { decoration = Math.min(decoration, Interval._TRV); l = 1; }
+    // acosh is increasing: the endpoint values, two ulps outward (acosh(1) = 0 is exact)
+    let result = new Interval(l === 1 ? 0 : Math.max(0, Interval._lo2(Math.acosh(l))), r === 1 ? 0 : Interval._hi2(Math.acosh(r)));
+	result.intervaldecoration(decoration);
     return result;
 	}
 
@@ -2753,22 +2705,30 @@ Interval.acosh=function(x) // Use the identity. acosh(x)=Ln(x+sqrt(x^2-1))
 ///
 /// @param {Interval} x Input interval
 /// @returns {Interval} Interval enclosure of atanh(x)
-Interval.atanh=function(x) // Use the identity. atanh(x)=0.5*Ln((1+x)/(1-x))
+Interval.atanh=function(x)
 	{
-    // Convert to Interval if needed
-    if (!(x instanceof Interval)) x = new Interval(x);
+    x = Interval._arg(x);
     if (x.isNaI())
         return Interval.NaI();
-
-    if(x.intervaltype()==0 ) // Empty interval?
+    if (x.isEmpty())
         return new Interval();// Return the EMPTY interval
-	if(x.leftinterval()<=-1||x.rightinterval()>=1) 
-		return Interval.NaI(); 
-	let result=Interval.mul(Interval(0.5),Interval.log(Interval.div(Interval.add(Interval.one,x),Interval.sub(Interval.one,x))));
-     // set the proper interval decoration 
-	result.intervaldecoration(x.intervaldecoration());
+    const [l, r] = x.toArray();
+    let decoration = x.intervaldecoration();
+    // IEEE 1788: the domain is the open interval (-1,1); outside it the result is empty (TRV)
+    if (r <= -1 || l >= 1) {
+        let e = new Interval();
+        e.intervaldecoration(Interval._TRV);
+        return e;
+    }
+    if (l <= -1 || r >= 1) decoration = Math.min(decoration, Interval._TRV);
+    // atanh is increasing and goes to -inf/+inf at -1/+1: two ulps outward (atanh(0) = 0 is exact)
+    const lo = (l <= -1) ? Number.NEGATIVE_INFINITY : (l === 0 ? 0 : Interval._lo2(Math.atanh(l)));
+    const hi = (r >= 1) ? Number.POSITIVE_INFINITY : (r === 0 ? 0 : Interval._hi2(Math.atanh(r)));
+    let result = new Interval(lo, hi);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) decoration = Math.min(decoration, Interval._DAC);
+	result.intervaldecoration(decoration);
     return result;
-	} 
+	}
 
 //////////////////////////////////////////////////////////////////////////
 //
@@ -2778,20 +2738,25 @@ Interval.atanh=function(x) // Use the identity. atanh(x)=0.5*Ln((1+x)/(1-x))
 //////////////////////////////////////////////////////////////////////////
 
 /// @brief Parse a textual interval representation.
-/// 
-/// Supports:
-///   - "0.1"
-///   - "[0.1,0.2]"
-///   - "(1e-3,2)"
+///
+/// Supports (white space and the digit separators ' and _ are ignored):
+///   - "0.1"                  a point; an inexact decimal gives the tightest enclosing interval
+///   - "[0.1,0.2]", "(1e-3,2]" bounds with closed [ ] or open ( ) ends; "," or ";" between them
+///   - "[1,]", "[,2]"         an omitted bound is infinite (IEEE 1788): [1,inf] and [-inf,2]
+///   - "Infinity", "-inf"     infinite bounds
+///   - "[empty]", "[]", "∅"   the empty interval; "[entire]" the real line; "[NaI]" Not an Interval
 ///
 /// Decimal literals are interpreted as exact rationals
 /// and converted to tight IEEE754 enclosures using nextafter.
-/// 
-/// Invalid input yields NaI.
-/// 
+/// A literal interval is COM when bounded and DAC when unbounded.
+/// An open interval with equal bounds, such as "(1)", is empty.
+/// Invalid input, or a lower bound above the upper bound, yields NaI.
+///
 /// @param {string} s Interval string
 /// @returns {Interval}
 function parseInterval(s){
+    if (s instanceof Interval) return s;
+    if (typeof s === "number") return new Interval(s);
     function decimalToRationalBigInt(s) {
       // Returns { sign: 1n|-1n, num: BigInt, den: BigInt }
       // representing sign * num/den, with num >= 0
@@ -2815,12 +2780,10 @@ function parseInterval(s){
         intPart = mant.slice(0, dot);
         fracPart = mant.slice(dot + 1);
       }
-      // Remove leading zeros in intPart for cleanliness
       if (intPart === "") intPart = "0";
-      if (fracPart === "") fracPart = "";
 
       // Digits only
-      if (!/^\d+$/.test(intPart) || (fracPart && !/^\d+$/.test(fracPart))) 
+      if (!/^\d+$/.test(intPart) || (fracPart && !/^\d+$/.test(fracPart)))
         return { sign: 1n, num: 0n, den: 0n }; // invalid
 
       const digits = (intPart + fracPart).replace(/^0+(?=\d)/, ""); // keep one digit if all zeros
@@ -2852,16 +2815,14 @@ function parseInterval(s){
 
       if (exp === 0) {
         // subnormal: value = frac * 2^(1-1075)
-        const num = frac;
-        const den = 1n << 1074n;
-        return { sign, num, den };
+        return { sign, num: frac, den: 1n << 1074n };
       } else {
         // normal: (2^52 + frac) * 2^(exp-1075)
         const mant = (1n << 52n) | frac;
         const e2 = BigInt(exp - 1075);
-        if (e2 >= 0n) 
+        if (e2 >= 0n)
           return { sign, num: mant << e2, den: 1n };
-        else 
+        else
           return { sign, num: mant, den: 1n << (-e2) };
       }
     }
@@ -2880,83 +2841,71 @@ function parseInterval(s){
         if (a.den === 0n && b.den === 0n) return av < bv ? -1 : av > bv ? 1 : 0;
         return a.den === 0n ? (a.sign < 0n ? -1 : 1) : (b.sign < 0n ? 1 : -1);
       }
-
+      // zeros of either sign are equal
+      if (a.num === 0n && b.num === 0n) return 0;
       // handle sign
-      if (a.sign !== b.sign) return a.sign < b.sign ? -1 : 1;
+      const as = a.num === 0n ? 0 : (a.sign < 0n ? -1 : 1), bs = b.num === 0n ? 0 : (b.sign < 0n ? -1 : 1);
+      if (as !== bs) return as < bs ? -1 : 1;
       // compare magnitudes: a.num/a.den ? b.num/b.den
       const left = a.num * b.den;
       const right = b.num * a.den;
       if (left === right) return 0;
       const mag = left < right ? -1 : 1;
-      return a.sign < 0n ? -mag : mag;
+      return as < 0 ? -mag : mag;
     }
 
     function parseDecimalEnclosingInterval(s) {
-      const x = parseFloat(s);
-
-      // Propagate NaN and infinities as NaI, or handle per your policy
-      if (Number.isNaN(x)) return { kind: "NaI" };
-      if (!Number.isFinite(x)) return { kind: "Inf", x };
-
-      const dec = decimalToRationalBigInt(s);
-      if (dec.den === 0n && dec.num === 0n) return { kind: "NaI" }; // invalid decimal form
-      const dbl = doubleToRationalBigInt(x);
-      // Compare intended decimal to the exact value of the parsed double
-      // target is dec.sign*dec.num/dec.den, parsed is dbl.sign*dbl.num/dbl.den
-      const c = cmpSignedRational(dec, dbl);
-      if (c === 0) {
-        // exact
+      // Infinite bounds
+      if (/^[+-]?inf(inity)?$/i.test(s)) {
+        const x = s[0] === "-" ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
         return { kind: "Exact", lo: x, hi: x };
       }
+      const x = parseFloat(s);
+      if (Number.isNaN(x)) return { kind: "NaI" };
+      const dec = decimalToRationalBigInt(s);
+      if (dec.den === 0n && dec.num === 0n) return { kind: "NaI" }; // invalid decimal form
+      if (!Number.isFinite(x))   // a decimal beyond the largest double: the bound lies between MAX_VALUE and infinity
+        return x > 0 ? { kind: "Inexact", lo: Number.MAX_VALUE, hi: x } : { kind: "Inexact", lo: x, hi: -Number.MAX_VALUE };
+      const dbl = doubleToRationalBigInt(x);
+      // Compare intended decimal to the exact value of the parsed double
+      const c = cmpSignedRational(dec, dbl);
+      if (c === 0) return { kind: "Exact", lo: x, hi: x };
       // Not exact: x is either below or above the intended decimal
-      if (c > 0) {
-        // intended decimal > parsed double x, so x is an under approximation
-        return { kind: "Inexact", lo: x, hi: Math.nextafter(x, Number.POSITIVE_INFINITY) };
-      } else { // c<0
-        // intended decimal < parsed double x, so x is an over approximation
-        return { kind: "Inexact", lo: Math.nextafter(x, Number.NEGATIVE_INFINITY), hi: x };
-      }
+      if (c > 0) return { kind: "Inexact", lo: x, hi: Math.nextafter(x, Number.POSITIVE_INFINITY) };
+      return { kind: "Inexact", lo: Math.nextafter(x, Number.NEGATIVE_INFINITY), hi: x };
     }
-    
-    // Regular expression to match and capture interval components
-	const split_re=/^([\[\(]?)((?:[+-]?(?:[\d]+(?:\.[\d]*)?)|(?:\.[\d]+))(?:[eE][+-]?[\d]+)?)?(?:[,]((?:[+-]?(?:[\d]+(?:\.[\d]*)?)|(?:\.[\d]+))(?:[eE][+-]?[\d]+)?))?([\]\)]?)$/;
-	s=s.replace(/[\s'_]+/g,"");  // Remove all white spaces and ' or _ separators from input string
-    // Check if the input string matches the interval pattern
-    if(split_re.test(s)==true) // Can it be split into lower and upper float numbers?
-		{let ls,hs,lower,upper;
-         let pattern = (RegExp.$1 === "" ? "[" : RegExp.$1) + (RegExp.$4 === "" ? "]" : RegExp.$4);
-         ls=RegExp.$2; hs=RegExp.$3;
-         lower = ls !== undefined && ls !== "" ? parseFloat(ls) : undefined;
-         upper = hs !== undefined && hs !== "" ? parseFloat(hs) : undefined;
-         // Return appropriate Interval objects based on parsed values
-         if(lower==undefined&&upper==undefined)
-            return new Interval();
-         if(upper==undefined) // Singleton interval?
-           { const enc = parseDecimalEnclosingInterval(ls);
-            if (enc.kind === "NaI") return Interval.NaI();
-            if(enc.lo>enc.hi)
-                {console.log("Wrong");}
-            let out = new Interval(enc.lo, enc.hi, "[]");
-            out.intervaldecoration(enc.kind === "Exact" ? Interval._COM : Interval._DAC);
-            return out;
-           //return new Interval(lower,lower,pattern);
-           }
-        // Regular interval
-        const loE = parseDecimalEnclosingInterval(ls);
-        const hiE = parseDecimalEnclosingInterval(hs);
-        if (loE.kind === "NaI" || hiE.kind === "NaI") return Interval.NaI();
-        const lo = loE.lo;     // outward on the low side
-        const hi = hiE.hi;     // outward on the high side
-         if(lo>hi)
-             {console.log("Wrong");}
-        let result = new Interval(lo, hi, pattern);
-        let deco = Interval._COM;
-        if (loE.kind !== "Exact" || hiE.kind !== "Exact") 
-            deco = Interval._DAC;
-        result.intervaldecoration(deco);
-        return result;
-  		//return new Interval(lower,upper,pattern);
-		}
-	else
-		return interval.NaI()
+
+	s = String(s).replace(/[\s'_]+/g,"");  // Remove all white spaces and ' or _ separators from input string
+    const low = s.toLowerCase();
+    if (low === "[nai]" || low === "nai") return Interval.NaI();
+    if (low === "" || low === "[]" || low === "[empty]" || low === "empty" || low === "\u2205" || low === "[\u2205]") return new Interval();
+    if (low === "[entire]" || low === "entire") return Interval.entire();
+    // [ or ( , lower bound, optional "," or ";" and upper bound, ] or )
+    const NUM = "[+-]?(?:(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?|inf(?:inity)?)";
+    const m = new RegExp("^([\\[\\(]?)(" + NUM + ")?(?:([,;])(" + NUM + ")?)?([\\]\\)]?)$", "i").exec(s);
+    if (!m) return Interval.NaI();
+    const pattern = (m[1] === "" ? "[" : m[1]) + (m[5] === "" ? "]" : m[5]);
+    const ls = m[2], hs = m[4], hasSep = m[3] !== undefined;
+    if (!hasSep) {
+        // A single number: a point (or the tightest interval around an inexact decimal)
+        if (ls === undefined) return Interval.NaI();
+        if (pattern !== "[]") return new Interval();           // "(1)" is an open singleton: empty
+        const enc = parseDecimalEnclosingInterval(ls);
+        if (enc.kind === "NaI" || !Number.isFinite(enc.lo) && enc.lo === enc.hi) return Interval.NaI();
+        return new Interval(enc.lo, enc.hi, "[]");
+    }
+    // Two bounds; an omitted bound is infinite
+    const loE = ls === undefined ? { kind: "Exact", lo: Number.NEGATIVE_INFINITY } : parseDecimalEnclosingInterval(ls);
+    const hiE = hs === undefined ? { kind: "Exact", hi: Number.POSITIVE_INFINITY } : parseDecimalEnclosingInterval(hs);
+    if (loE.kind === "NaI" || hiE.kind === "NaI") return Interval.NaI();
+    const lo = loE.lo;     // outward on the low side
+    const hi = hiE.hi;     // outward on the high side
+    if (lo > hi || lo === Number.POSITIVE_INFINITY || hi === Number.NEGATIVE_INFINITY)
+        return Interval.NaI();                                  // not a valid interval
+    return new Interval(lo, hi, pattern);
 	}
+
+// Make the library usable from Node.js as well (no effect in a browser)
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = { Interval, parseInterval };
+}
